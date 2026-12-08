@@ -1,0 +1,49 @@
+# Coolify deployment of Crawl4AI. Kept separate from docker-compose.yml so that
+# syncing this fork with unclecode/crawl4ai does not cause conflicts.
+#
+# Reached through the Cloudflare tunnel route:
+#   https://crawl4ai.mikaranja.com -> http://<server>:11235
+#
+# Every endpoint except /health needs "Authorization: Bearer <token>".
+# Coolify generates the token (SERVICE_PASSWORD_64_CRAWL4AI); copy it from the
+# app's Environment Variables screen. LLM keys are optional and only needed for
+# the LLM extraction features; set them there too.
+services:
+  crawl4ai:
+    # Pinned on purpose. To update, change the tag and redeploy.
+    image: unclecode/crawl4ai:0.9.6
+    ports:
+      - "11235:11235"
+    environment:
+      - CRAWL4AI_API_TOKEN=${SERVICE_PASSWORD_64_CRAWL4AI}
+      - CRAWL4AI_ALLOW_DEEP_CRAWL=${CRAWL4AI_ALLOW_DEEP_CRAWL:-false}
+      - LLM_PROVIDER=${LLM_PROVIDER:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    shm_size: "1gb"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/lib/redis:uid=999,gid=999,mode=0700
+      - /var/lib/crawl4ai/outputs:uid=999,gid=999,mode=0700
+      - /home/appuser/.crawl4ai:uid=999,gid=999,mode=0700
+      - /home/appuser/.cache/url_seeder:uid=999,gid=999,mode=0700
+      - /home/appuser/.gunicorn:uid=999,gid=999,mode=0700
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          pids: 512
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11235/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    user: "appuser"

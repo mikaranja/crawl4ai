@@ -87,6 +87,7 @@ strategy = BFSDeepCrawlStrategy(
 - **`score_threshold`**: Minimum score for URLs to be crawled (default: -inf)
 - **`filter_chain`**: FilterChain instance for URL filtering
 - **`url_scorer`**: Scorer instance for evaluating URLs
+- **`dispatcher`**: Dispatcher forwarded to `arun_many()` for each batch (optional, see [8.3](#83-using-batch_size-and-dispatcher))
 
 ### 2.2 DFSDeepCrawlStrategy (Depth-First Search)
 
@@ -111,6 +112,7 @@ strategy = DFSDeepCrawlStrategy(
 - **`score_threshold`**: Minimum score for URLs to be crawled (default: -inf)
 - **`filter_chain`**: FilterChain instance for URL filtering
 - **`url_scorer`**: Scorer instance for evaluating URLs
+- **`dispatcher`**: Dispatcher forwarded to `arun_many()` for each batch (optional, see [8.3](#83-using-batch_size-and-dispatcher))
 
 ### 2.3 BestFirstCrawlingStrategy (⭐️ - Recommended Deep crawl strategy)
 
@@ -141,6 +143,7 @@ This crawling approach:
 - Helps focus crawl resources on the most relevant content
 - Can limit total pages crawled with `max_pages`
 - Does not need `score_threshold` as it naturally prioritizes by score
+- Crawls URLs in rounds of `batch_size` (default: 10), see [8.3](#83-using-batch_size-and-dispatcher)
 
 ---
 
@@ -462,6 +465,36 @@ strategy = DFSDeepCrawlStrategy(
 
 Note that for BestFirstCrawlingStrategy, score_threshold is not needed since pages are already processed in order of highest score first.
 
+### 8.3 Using batch_size and dispatcher
+
+Deep crawl strategies hand URLs to `arun_many()` in batches: BFS one level at a time, DFS one URL at a time, and BestFirst in rounds of `batch_size` URLs. You can pass a `dispatcher` to any strategy to control how each batch is crawled, for example to rate-limit requests to a site:
+
+```python
+from crawl4ai import RateLimiter
+from crawl4ai.async_dispatcher import MemoryAdaptiveDispatcher
+
+dispatcher = MemoryAdaptiveDispatcher(
+    max_session_permit=5,      # At most 5 concurrent pages
+    rate_limiter=RateLimiter(  # Back off on 429/503 responses
+        base_delay=(1.0, 2.0),
+        max_delay=30.0,
+        max_retries=2
+    ),
+)
+
+strategy = BestFirstCrawlingStrategy(
+    max_depth=2,
+    url_scorer=scorer,
+    max_pages=50,
+    batch_size=5,              # URLs pulled from the priority queue per round (default: 10)
+    dispatcher=dispatcher,     # Forwarded to arun_many() for every batch (optional)
+)
+```
+
+Note that `arun_many()` runs once per batch, so the dispatcher is started and stopped around every batch rather than once for the whole crawl. The rate limiter's per-domain delays carry over between batches, but the dispatcher's memory monitoring restarts each batch, and an attached `CrawlerMonitor` resets its timer and terminal display each batch.
+
+See [Advanced Multi-URL Crawling](../advanced/multi-url-crawling.md) for all dispatcher options.
+
 ## 9. Common Pitfalls & Tips
 
 1.**Set realistic limits.** Be cautious with `max_depth` values > 3, which can exponentially increase crawl size. Use `max_pages` to set hard limits.
@@ -635,11 +668,172 @@ When `resume_state=None` and `on_state_change=None` (the defaults), there is no 
 
 ---
 
-## 11. Prefetch Mode for Fast URL Discovery
+## 11. Cancellation Support for Deep Crawls
+
+For production environments like cloud platforms, you often need to stop a running crawl mid-execution—whether the user changed their mind, specified the wrong URL, or wants to control costs. Crawl4AI provides built-in cancellation support for all deep crawl strategies.
+
+### 11.1 Two Ways to Cancel
+
+**Option A: Callback-based cancellation** (recommended for external systems)
+
+Use `should_cancel` to check an external source (Redis, database, API) before each URL:
+
+```python
+from crawl4ai.deep_crawling import BFSDeepCrawlStrategy
+
+async def check_if_cancelled():
+    # Check Redis, database, or any external source
+    job = await redis.get(f"job:{job_id}")
+    return job.get("status") == "cancelled"
+
+strategy = BFSDeepCrawlStrategy(
+    max_depth=3,
+    max_pages=1000,
+    should_cancel=check_if_cancelled,  # Called before each URL
+)
+```
+
+**Option B: Direct cancellation** (for in-process control)
+
+Call `cancel()` directly on the strategy instance:
+
+```python
+strategy = BFSDeepCrawlStrategy(max_depth=3, max_pages=1000)
+
+# In another coroutine or thread:
+strategy.cancel()  # Thread-safe, stops before next URL
+```
+
+### 11.2 Checking Cancellation Status
+
+Use the `cancelled` property to check if a crawl was cancelled:
+
+```python
+async with AsyncWebCrawler() as crawler:
+    results = await crawler.arun(url, config=config)
+
+if strategy.cancelled:
+    print(f"Crawl was cancelled after {len(results)} pages")
+else:
+    print(f"Crawl completed with {len(results)} pages")
+```
+
+### 11.3 State Notifications Include Cancelled Flag
+
+When using `on_state_change`, the state dictionary includes a `cancelled` field:
+
+```python
+async def handle_state(state: dict):
+    if state.get("cancelled"):
+        print("Crawl was cancelled!")
+        print(f"Crawled {state['pages_crawled']} pages before cancellation")
+    # Save state for potential resume
+    await redis.set("crawl_state", json.dumps(state))
+
+strategy = BFSDeepCrawlStrategy(
+    max_depth=3,
+    should_cancel=check_cancelled,
+    on_state_change=handle_state,
+)
+```
+
+### 11.4 Key Behaviors
+
+| Scenario | Behavior |
+|----------|----------|
+| Cancel before first URL | Returns empty results, `cancelled=True` |
+| Cancel during crawl | Completes current URL, then stops |
+| Callback raises exception | Logged as warning, crawl continues (fail-open) |
+| Strategy reuse after cancel | Works normally (cancel flag auto-resets) |
+| Sync callback function | Supported (auto-detected and handled) |
+
+### 11.5 Complete Example: Cloud Platform Job Cancellation
+
+```python
+import asyncio
+import json
+import redis.asyncio as redis
+from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
+from crawl4ai.deep_crawling import BFSDeepCrawlStrategy
+
+async def run_cancellable_crawl(job_id: str, start_url: str):
+    redis_client = redis.Redis(host='localhost', port=6379, db=0)
+
+    # Check external cancellation source
+    async def check_cancelled():
+        status = await redis_client.get(f"job:{job_id}:status")
+        return status == b"cancelled"
+
+    # Save progress for monitoring and recovery
+    async def save_progress(state: dict):
+        await redis_client.set(
+            f"job:{job_id}:state",
+            json.dumps(state)
+        )
+        # Update job progress
+        await redis_client.set(
+            f"job:{job_id}:pages_crawled",
+            state["pages_crawled"]
+        )
+
+    strategy = BFSDeepCrawlStrategy(
+        max_depth=3,
+        max_pages=500,
+        should_cancel=check_cancelled,
+        on_state_change=save_progress,
+    )
+
+    config = CrawlerRunConfig(
+        deep_crawl_strategy=strategy,
+        stream=True,
+    )
+
+    results = []
+    try:
+        async with AsyncWebCrawler() as crawler:
+            async for result in await crawler.arun(start_url, config=config):
+                results.append(result)
+                print(f"Crawled: {result.url}")
+    finally:
+        # Report final status
+        if strategy.cancelled:
+            await redis_client.set(f"job:{job_id}:status", "cancelled")
+            print(f"Job cancelled after {len(results)} pages")
+        else:
+            await redis_client.set(f"job:{job_id}:status", "completed")
+            print(f"Job completed with {len(results)} pages")
+
+        await redis_client.close()
+
+    return results
+
+# Usage
+# asyncio.run(run_cancellable_crawl("job-123", "https://example.com"))
+#
+# To cancel from another process:
+# redis_client.set("job:job-123:status", "cancelled")
+```
+
+### 11.6 Supported Strategies
+
+Cancellation works identically across all deep crawl strategies:
+
+- **BFSDeepCrawlStrategy** - Breadth-first search
+- **DFSDeepCrawlStrategy** - Depth-first search
+- **BestFirstCrawlingStrategy** - Priority-based crawling
+
+All strategies support:
+- `should_cancel` callback parameter
+- `cancel()` method
+- `cancelled` property
+
+---
+
+## 12. Prefetch Mode for Fast URL Discovery
 
 When you need to quickly discover URLs without full page processing, use **prefetch mode**. This is ideal for two-phase crawling where you first map the site, then selectively process specific pages.
 
-### 11.1 Enabling Prefetch Mode
+### 12.1 Enabling Prefetch Mode
 
 ```python
 from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
@@ -654,7 +848,7 @@ async with AsyncWebCrawler() as crawler:
     print(f"Found {len(result.links['external'])} external links")
 ```
 
-### 11.2 What Gets Skipped
+### 12.2 What Gets Skipped
 
 Prefetch mode uses a fast path that bypasses heavy processing:
 
@@ -667,14 +861,14 @@ Prefetch mode uses a fast path that bypasses heavy processing:
 | Media extraction | ✅ | ❌ Skipped |
 | LLM extraction | ✅ | ❌ Skipped |
 
-### 11.3 Performance Benefit
+### 12.3 Performance Benefit
 
 - **Normal mode**: Full pipeline (~2-5 seconds per page)
 - **Prefetch mode**: HTML + links only (~200-500ms per page)
 
 This makes prefetch mode **5-10x faster** for URL discovery.
 
-### 11.4 Two-Phase Crawling Pattern
+### 12.4 Two-Phase Crawling Pattern
 
 The most common use case is two-phase crawling:
 
@@ -720,7 +914,7 @@ if __name__ == "__main__":
     print(f"Fully processed {len(results)} pages")
 ```
 
-### 11.5 Use Cases
+### 12.5 Use Cases
 
 - **Site mapping**: Quickly discover all URLs before deciding what to process
 - **Link validation**: Check which pages exist without heavy processing
@@ -729,7 +923,7 @@ if __name__ == "__main__":
 
 ---
 
-## 12. Summary & Next Steps
+## 13. Summary & Next Steps
 
 In this **Deep Crawling with Crawl4AI** tutorial, you learned to:
 
@@ -740,6 +934,7 @@ In this **Deep Crawling with Crawl4AI** tutorial, you learned to:
 - Limit crawls with `max_pages` and `score_threshold` parameters
 - Build a complete advanced crawler with combined techniques
 - **Implement crash recovery** with `resume_state` and `on_state_change` for production deployments
+- **Cancel running crawls** with `should_cancel` callback or `cancel()` method for cloud platform job management
 - **Use prefetch mode** for fast URL discovery and two-phase crawling
 
 With these tools, you can efficiently extract structured data from websites at scale, focusing precisely on the content you need for your specific use case.

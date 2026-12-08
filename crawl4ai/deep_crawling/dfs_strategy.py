@@ -1,4 +1,5 @@
 # dfs_deep_crawl_strategy.py
+import asyncio
 from typing import AsyncGenerator, Optional, Set, Dict, List, Tuple
 
 from ..models import CrawlResult
@@ -38,6 +39,9 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
         in control of traversal. Every successful page bumps ``_pages_crawled`` and
         seeds new stack items discovered via :meth:`link_discovery`.
         """
+        # Reset cancel event for strategy reuse
+        self._cancel_event = asyncio.Event()
+
         # Conditional state initialization for resume support
         if self._resume_state:
             visited = set(self._resume_state.get("visited", []))
@@ -56,9 +60,15 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
             stack: List[Tuple[str, Optional[str], int]] = [(start_url, None, 0)]
             depths: Dict[str, int] = {start_url: 0}
             results: List[CrawlResult] = []
+            self._pages_crawled = 0
             self._reset_seen(start_url)
 
         while stack and not self._cancel_event.is_set():
+            # Check external cancellation callback before processing this URL
+            if await self._check_cancellation():
+                self.logger.info("Crawl cancelled by user")
+                break
+
             url, parent, depth = stack.pop()
             if url in visited or depth > self.max_depth:
                 continue
@@ -66,7 +76,12 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
 
             # Clone config to disable recursive deep crawling.
             batch_config = config.clone(deep_crawl_strategy=None, stream=False)
-            url_results = await crawler.arun_many(urls=[url], config=batch_config)
+            arun_many_kwargs = (
+                {"dispatcher": self.dispatcher} if self.dispatcher is not None else {}
+            )
+            url_results = await crawler.arun_many(
+                urls=[url], config=batch_config, **arun_many_kwargs
+            )
             
             for result in url_results:
                 result.metadata = result.metadata or {}
@@ -105,9 +120,28 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
                             "depths": depths,
                             "pages_crawled": self._pages_crawled,
                             "dfs_seen": list(self._dfs_seen),
+                            "cancelled": self._cancel_event.is_set(),
                         }
                         self._last_state = state
                         await self._on_state_change(state)
+
+        # Final state update if cancelled
+        if self._cancel_event.is_set() and self._on_state_change:
+            state = {
+                "strategy_type": "dfs",
+                "visited": list(visited),
+                "stack": [
+                    {"url": u, "parent_url": p, "depth": d}
+                    for u, p, d in stack
+                ],
+                "depths": depths,
+                "pages_crawled": self._pages_crawled,
+                "dfs_seen": list(self._dfs_seen),
+                "cancelled": True,
+            }
+            self._last_state = state
+            await self._on_state_change(state)
+
         return results
 
     async def _arun_stream(
@@ -123,6 +157,9 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
         yielded before we even look at the next stack entry. Successful crawls
         still feed :meth:`link_discovery`, keeping DFS order intact.
         """
+        # Reset cancel event for strategy reuse
+        self._cancel_event = asyncio.Event()
+
         # Conditional state initialization for resume support
         if self._resume_state:
             visited = set(self._resume_state.get("visited", []))
@@ -138,16 +175,27 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
             visited: Set[str] = set()
             stack: List[Tuple[str, Optional[str], int]] = [(start_url, None, 0)]
             depths: Dict[str, int] = {start_url: 0}
+            self._pages_crawled = 0
             self._reset_seen(start_url)
 
         while stack and not self._cancel_event.is_set():
+            # Check external cancellation callback before processing this URL
+            if await self._check_cancellation():
+                self.logger.info("Crawl cancelled by user")
+                break
+
             url, parent, depth = stack.pop()
             if url in visited or depth > self.max_depth:
                 continue
             visited.add(url)
 
             stream_config = config.clone(deep_crawl_strategy=None, stream=True)
-            stream_gen = await crawler.arun_many(urls=[url], config=stream_config)
+            arun_many_kwargs = (
+                {"dispatcher": self.dispatcher} if self.dispatcher is not None else {}
+            )
+            stream_gen = await crawler.arun_many(
+                urls=[url], config=stream_config, **arun_many_kwargs
+            )
             async for result in stream_gen:
                 result.metadata = result.metadata or {}
                 result.metadata["depth"] = depth
@@ -183,9 +231,27 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
                             "depths": depths,
                             "pages_crawled": self._pages_crawled,
                             "dfs_seen": list(self._dfs_seen),
+                            "cancelled": self._cancel_event.is_set(),
                         }
                         self._last_state = state
                         await self._on_state_change(state)
+
+        # Final state update if cancelled
+        if self._cancel_event.is_set() and self._on_state_change:
+            state = {
+                "strategy_type": "dfs",
+                "visited": list(visited),
+                "stack": [
+                    {"url": u, "parent_url": p, "depth": d}
+                    for u, p, d in stack
+                ],
+                "depths": depths,
+                "pages_crawled": self._pages_crawled,
+                "dfs_seen": list(self._dfs_seen),
+                "cancelled": True,
+            }
+            self._last_state = state
+            await self._on_state_change(state)
 
     async def link_discovery(
         self,
@@ -246,7 +312,7 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
             if not normalized_url or normalized_url in seen:
                 continue
 
-            if not await self.can_process_url(raw_url, next_depth):
+            if not await self.can_process_url(normalized_url, next_depth):
                 self.stats.urls_skipped += 1
                 continue
 
