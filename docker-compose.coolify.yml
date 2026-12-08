@@ -18,6 +18,8 @@ services:
       - CRAWL4AI_API_TOKEN=${SERVICE_PASSWORD_64_CRAWL4AI}
       - CRAWL4AI_ALLOW_DEEP_CRAWL=${CRAWL4AI_ALLOW_DEEP_CRAWL:-false}
       - LLM_PROVIDER=${LLM_PROVIDER:-}
+      # Key for LLM_PROVIDER, e.g. an OpenRouter key; set it in Coolify.
+      - LLM_API_KEY=${LLM_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
