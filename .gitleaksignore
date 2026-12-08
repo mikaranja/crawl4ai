@@ -3,3 +3,5 @@ deploy/docker/tests/test_security_hook_scope.py:generic-api-key:77
 deploy/docker/tests/test_security_context_partition.py:generic-api-key:330
 tests/proxy/test_proxy_regression.py:generic-api-key:43
 tests/proxy/test_persistent_proxy.py:generic-api-key:32
+112f44a97d6896fda1200a3f5f926c625d62c05e:tests/proxy/test_platform_match.py:generic-api-key:37
+112f44a97d6896fda1200a3f5f926c625d62c05e:tests/proxy/test_chanel_debug.py:generic-api-key:32
