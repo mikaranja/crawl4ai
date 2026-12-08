@@ -1,8 +1,8 @@
 # Coolify deployment of Crawl4AI. Kept separate from docker-compose.yml so that
 # syncing this fork with unclecode/crawl4ai does not cause conflicts.
 #
-# Reached through the Cloudflare tunnel route:
-#   https://crawl4ai.mikaranja.com -> http://<server>:11235
+# Reached only through the Coolify proxy at https://crawl4ai.mikaranja.com
+# (set the service domain with :11235). No host port is published.
 #
 # Every endpoint except /health needs "Authorization: Bearer <token>".
 # Coolify generates the token (SERVICE_PASSWORD_64_CRAWL4AI); copy it from the
@@ -12,8 +12,8 @@ services:
   crawl4ai:
     # Pinned on purpose. To update, change the tag and redeploy.
     image: unclecode/crawl4ai:0.9.6
-    ports:
-      - "11235:11235"
+    expose:
+      - "11235"
     environment:
       - CRAWL4AI_API_TOKEN=${SERVICE_PASSWORD_64_CRAWL4AI}
       - CRAWL4AI_ALLOW_DEEP_CRAWL=${CRAWL4AI_ALLOW_DEEP_CRAWL:-false}
